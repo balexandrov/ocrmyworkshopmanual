@@ -192,10 +192,15 @@ def make_color_line_pdf(path: Path, size=(1000, 1400)) -> Path:
     return path
 
 
-def make_scan_pdf(path: Path, npages: int = 3, dpi: int = 300) -> Path:
+def make_scan_pdf(path: Path, npages: int = 3, dpi: int = 300, readable: bool = False) -> Path:
     """Make a multi-page 'scanned' PDF: each page is a grayscale raster of black text on
     white at `dpi` (DeviceGray image, no vector text) — i.e. a high-resolution bitonal
-    scan that JBIG2 compresses hugely and whose native DPI can exceed the render floor."""
+    scan that JBIG2 compresses hugely and whose native DPI can exceed the render floor.
+
+    `readable`: the text must be OCR-able on every platform. Arial is absent on a Linux CI
+    runner, and PIL's fallback bitmap font is ~11 px tall whatever the dpi -- Tesseract reads
+    nothing of it, so a test that compares OCR text passed on Windows and failed in CI. Pillow's
+    built-in scalable font is used then instead."""
     import img2pdf
     from PIL import Image, ImageDraw, ImageFont
     from pypdf import PdfReader, PdfWriter
@@ -203,7 +208,7 @@ def make_scan_pdf(path: Path, npages: int = 3, dpi: int = 300) -> Path:
     try:
         font = ImageFont.truetype('arial.ttf', round(dpi * 0.13))
     except Exception:
-        font = ImageFont.load_default()
+        font = ImageFont.load_default(round(dpi * 0.13)) if readable else ImageFont.load_default()
     wr = PdfWriter()
     for i in range(npages):
         im = Image.new('L', (wpx, hpx), 255)

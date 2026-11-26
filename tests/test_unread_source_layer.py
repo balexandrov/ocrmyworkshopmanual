@@ -34,7 +34,7 @@ def _gibberish(npages=1):
 
 @pytest.mark.skipif(_no_ocr is not None, reason=str(_no_ocr))
 def test_an_unread_layer_is_recognised(tmp_path):
-    f = U.make_scan_pdf(tmp_path / 's.pdf', npages=1, dpi=200)
+    f = U.make_scan_pdf(tmp_path / 's.pdf', npages=1, dpi=200, readable=True)
     got = owm._source_layer_unread(f, [0], _gibberish(), _shown())
     assert got is not None and got[0] < 0.2 and got[1] >= 0.5, got
 
@@ -42,21 +42,21 @@ def test_an_unread_layer_is_recognised(tmp_path):
 @pytest.mark.skipif(_no_ocr is not None, reason=str(_no_ocr))
 def test_a_real_loss_is_still_a_loss(tmp_path):
     """The source layer reads the page; ours does not -- that is damage, and stays fatal."""
-    f = U.make_scan_pdf(tmp_path / 's.pdf', npages=1, dpi=200)
+    f = U.make_scan_pdf(tmp_path / 's.pdf', npages=1, dpi=200, readable=True)
     assert owm._source_layer_unread(f, [0], _shown(), _gibberish()) is None
 
 
 @pytest.mark.skipif(_no_ocr is not None, reason=str(_no_ocr))
 def test_both_layers_unread_is_not_excused(tmp_path):
     """Neither layer reads the page (e.g. a non-Latin book OCR'd with the wrong model): no verdict."""
-    f = U.make_scan_pdf(tmp_path / 's.pdf', npages=1, dpi=200)
+    f = U.make_scan_pdf(tmp_path / 's.pdf', npages=1, dpi=200, readable=True)
     assert owm._source_layer_unread(f, [0], _gibberish(), _gibberish()) is None
 
 
 def _turned_scan_with_garbage_layer(path, npages=2, dpi=300):
     """The body shop manual's shape: each page image stored upside down, /Rotate 180 so it shows
     upright, and an invisible text layer that read the stored image -- gibberish."""
-    U.make_scan_pdf(path, npages=npages, dpi=dpi)
+    U.make_scan_pdf(path, npages=npages, dpi=dpi, readable=True)
     with pikepdf.open(str(path), allow_overwriting_input=True) as pdf:
         for page in pdf.pages:
             w, h = (float(v) for v in page.mediabox[2:])
