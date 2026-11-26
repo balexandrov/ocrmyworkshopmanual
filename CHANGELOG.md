@@ -5,6 +5,34 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — a page tree nested past qpdf's limit is flattened first
+
+A 391-page scanned bulletin collection hung its pages 170 levels deep under 191 intermediate
+`/Pages` nodes. qpdf refuses that ("/Pages structure too deeply nested"), so pikepdf, ocrmypdf and
+the tool's own page count all failed, and the file was FAILED as "source page count unknown (no
+reader could open it)" although MuPDF and Ghostscript read it. `pdfrepair.flatten_page_tree` now
+re-hangs every page off the root node (inherited attributes written onto the pages, nothing else
+changed) before any other pass opens the file, audited for page count, byte-identical content
+streams, annotations and outline items. The note says `page tree flattened`.
+
+### Fixed — a source text layer that never read its own pages no longer fails the file
+
+A 44-page body shop manual was scanned upside down and stored with `/Rotate 180`; the scanner's OCR
+read the stored image, so its layer is gibberish ("JeduInq aql lo acepns"). A correct new layer
+scored word recall 0.00 against it and the file was FAILED. Before failing on low recall, the audit
+now reads the sampled source pages afresh as a viewer shows them, and accepts the file only when the
+old layer matches under 0.2 of what the pages show and the new one at least 0.5 (here 0.00 and
+0.95). A real loss, or a book read with the wrong language, still fails.
+
+### Fixed — ocrmypdf's "invalid output" over an image it never touched
+
+ocrmypdf exits 4 when any stream of its output fails to decode, including images it passed through.
+A 413-page service highlights scan has two JPEG 2000 covers that Pillow's OpenJPEG rejects while
+MuPDF and Ghostscript draw them whole, so the file was FAILED. Exit 4 is now accepted when every
+stream ocrmypdf rejects is byte-identical to a source stream that fails the same check, and the page
+contents parse with no qpdf warnings; anything else still fails. Exit 4 is also no longer retried:
+the same file gets the same verdict, and three OCR passes of the 413 pages bought nothing.
+
 ### Fixed — `--replace-text` strips a text stub that shows only blanks
 
 Some scan-to-PDF tools leave a fill-mode text object on every page that shows nothing but spaces

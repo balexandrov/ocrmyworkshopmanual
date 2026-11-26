@@ -250,6 +250,147 @@ def repair(src, dest_dir=None, reach=10, apply=False, tmp_dir=None):
     return report
 
 
+INHERITABLE = ('/Resources', '/MediaBox', '/CropBox', '/Rotate')
+DEEP_TREE = 'too deeply nested'          # qpdf's words when it refuses a page tree
+
+
+def is_deep_page_tree(src):
+    """True when qpdf (so pikepdf, so ocrmypdf) refuses `src` because its page tree nests too deep."""
+    try:
+        with pikepdf.open(str(src)):
+            return False
+    except pikepdf.PdfError as ex:
+        return DEEP_TREE in str(ex)
+    except Exception:
+        return False
+
+
+def _outline_count(first, get, key):
+    """Outline items under `first`, walked without recursion (/First down, /Next across).
+    `key` names an item by its object number: pikepdf hands out a fresh wrapper per access, so
+    Python's id() of one repeats and stopped the walk at 3 of 23 items in the first trial."""
+    n, stack, seen = 0, [first], set()
+    while stack:
+        node = stack.pop()
+        while node is not None:
+            k = key(node)
+            node = get(node)
+            if node is None or k in seen:
+                break
+            seen.add(k)
+            n += 1
+            if '/First' in node:
+                stack.append(node['/First'])
+            node = node.get('/Next')
+    return n
+
+
+def flatten_page_tree(src, out):
+    """Write `src` to `out` with every page a direct kid of the root /Pages node.
+
+    WHY. A page tree nested past qpdf's limit stops everything built on qpdf: pikepdf.open raises
+    "/Pages structure too deeply nested (getAllPages)", pypdf's page list raises "Maximum page tree
+    depth reached: 101 > 100", and ocrmypdf cannot start. MuPDF and Ghostscript read the file
+    fine, so it is a valid PDF that only our readers refuse. Measured on a 391-page scanned bulletin
+    collection: 192 intermediate /Pages nodes, 1-6 kids each, leaves at depth up to 170. The tool
+    failed it as "source page count unknown (no reader could open it)".
+
+    WHAT CHANGES. Only the page tree: the root /Pages gets the leaves, in document order, as its
+    /Kids; each page's /Parent points at the root; the intermediate nodes are dropped. An attribute
+    a page inherited from an intermediate node (/Resources, /MediaBox, /CropBox, /Rotate) is written
+    onto the page first, nearest ancestor winning, so no page changes what it draws. Everything else
+    -- content streams, images, annotations, the outline, named destinations -- is copied as-is.
+
+    AUDIT. The output must open in pikepdf with the same page count, every page's content stream(s)
+    byte-identical (raw, still encoded) to the source's, the same annotation count per page and the
+    same number of outline items. Returns a report dict; `out` exists only if the audit passed.
+    """
+    from pypdf import PdfWriter
+    from pypdf.generic import ArrayObject, NameObject, NumberObject
+
+    reader = PdfReader(str(src), strict=False)
+    if reader.is_encrypted:
+        reader.decrypt('')
+    root = reader.trailer['/Root']
+    root_ref = root.raw_get('/Pages')
+    tree = root_ref.get_object()
+
+    # iterative depth-first walk, kids in order; each entry carries the attributes it inherits
+    leaves, inner, depth_max, pushed = [], 0, 0, 0
+    stack = [(root_ref, {}, 0)]
+    seen = set()
+    while stack:
+        ref, inh, depth = stack.pop()
+        node = ref.get_object()
+        key = (ref.idnum, ref.generation) if hasattr(ref, 'idnum') else id(node)
+        if key in seen:
+            raise ValueError('page tree reaches a node twice')
+        seen.add(key)
+        if '/Kids' in node:
+            inner += 1
+            here = dict(inh)
+            for a in INHERITABLE:
+                if a in node:
+                    here[a] = node.raw_get(a)
+            for kid in reversed(list(node['/Kids'])):
+                stack.append((kid, here, depth + 1))
+        else:
+            for a, v in inh.items():
+                if a not in node:
+                    node[NameObject(a)] = v
+                    pushed += 1
+            leaves.append(ref)
+            depth_max = max(depth_max, depth)
+    report = {'pages': len(leaves), 'nodes': inner - 1, 'depth': depth_max, 'inherited': pushed}
+
+    # the source's own numbers, read off the leaves (its page list is what cannot be asked for)
+    def contents(page, get):
+        c = page.get('/Contents')
+        c = get(c) if c is not None else None
+        parts = list(c) if isinstance(c, (list, ArrayObject)) else [c]
+        return [get(p) for p in parts if p is not None]
+
+    src_streams = [[s._data for s in contents(r.get_object(), lambda o: o.get_object())]
+                   for r in leaves]
+    src_annots = [len(r.get_object().get('/Annots') or []) for r in leaves]
+    ol = root.get('/Outlines')
+    src_outline = _outline_count(ol.raw_get('/First'), lambda o: o.get_object(),
+                                 lambda o: getattr(o, 'idnum', id(o))) if ol and '/First' in ol else 0
+
+    tree[NameObject('/Kids')] = ArrayObject(leaves)
+    tree[NameObject('/Count')] = NumberObject(len(leaves))
+    for ref in leaves:
+        ref.get_object()[NameObject('/Parent')] = root_ref
+    writer = PdfWriter(clone_from=reader)
+    part = str(out) + '.part'
+    with open(part, 'wb') as fh:
+        writer.write(fh)
+
+    try:
+        with pikepdf.open(part) as chk:
+            if len(chk.pages) != len(leaves):
+                raise ValueError(f'page count {len(leaves)} -> {len(chk.pages)}')
+            for i, page in enumerate(chk.pages):
+                c = page.obj.get('/Contents')
+                parts = list(c) if isinstance(c, pikepdf.Array) else ([c] if c is not None else [])
+                if [p.read_raw_bytes() for p in parts] != src_streams[i]:
+                    raise ValueError(f'page {i + 1}: content stream changed')
+                if len(page.obj.get('/Annots') or []) != src_annots[i]:
+                    raise ValueError(f'page {i + 1}: annotation count changed')
+            o2 = chk.Root.get('/Outlines')
+            n2 = (_outline_count(o2.get('/First'), lambda o: o,
+                                 lambda o: o.objgen if o.is_indirect else id(o))
+                  if o2 is not None and '/First' in o2 else 0)
+            if n2 != src_outline:
+                raise ValueError(f'outline items {src_outline} -> {n2}')
+    except Exception:
+        os.remove(part)
+        raise
+    os.replace(part, str(out))
+    report['outline'] = src_outline
+    return report
+
+
 def main(argv=None):
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
