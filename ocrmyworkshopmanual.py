@@ -108,6 +108,7 @@ from pypdf import PdfReader, PdfWriter
 
 import pdffonts
 import pdflinks
+import pdfrepair
 import pdfspaces
 import pdfwatermark
 from scipy import ndimage
@@ -1769,6 +1770,62 @@ def _ocr_donor_from_render(src_p: Path, work: Path, language: str, timeout: int,
     return out, enote
 
 
+def _inherited_stream_errors(src_p: Path, out_p: Path):
+    """The output's undecodable streams, when EVERY reason ocrmypdf has to call `out_p` invalid is
+    a stream byte-identical to one in `src_p` that fails the same check there; else None.
+
+    ocrmypdf exits 4 ("The generated PDF is INVALID") when any stream of its output fails to
+    decode, including images it never touched. Measured on a 413-page 1993 service highlights
+    scan: its two covers are JPEG 2000 that Pillow's OpenJPEG 2.5.4 rejects at every reduction
+    ("broken data stream when reading image file") while MuPDF and Ghostscript draw them whole
+    and each codestream ends in its EOC marker. Those streams pass through --force-ocr
+    unchanged, so the file was FAILED, original kept, unsearchable, over bytes it already had.
+
+    Differential, like the audit: a stream counts as inherited only if its raw bytes equal a
+    source stream's and that source stream fails the very check ocrmypdf ran. Anything else
+    ocrmypdf would object to -- a stream we changed, a content stream that does not parse, a
+    qpdf warning -- returns None and the failure stands."""
+    import pikepdf
+    try:
+        from ocrmypdf._stream_check import _check_stream, check_streams
+        from ocrmypdf.helpers import _DiscardingParser
+    except Exception:
+        return None                       # ocrmypdf moved its checker: no verdict, keep failing
+    num = re.compile(r'stream (\d+) (\d+) R')
+    try:
+        with pikepdf.open(str(out_p)) as o:
+            if o.get_warnings():
+                return None
+            for page in o.pages:
+                page.parse_contents(_DiscardingParser())
+            bad = {}
+            for msg in check_streams(o):
+                m = num.search(msg)
+                if not m:
+                    return None
+                bad[(int(m[1]), int(m[2]))] = o.get_object(int(m[1]), int(m[2])).read_raw_bytes()
+        if not bad:
+            return None
+        want = {len(b) for b in bad.values()}
+        found = set()
+        with pikepdf.open(str(src_p)) as s:
+            for obj in s.objects:
+                if not isinstance(obj, pikepdf.Stream):
+                    continue
+                raw = obj.read_raw_bytes()
+                if len(raw) not in want:
+                    continue
+                for og, b in bad.items():
+                    if og not in found and raw == b:
+                        try:
+                            _check_stream(obj)
+                        except Exception:
+                            found.add(og)    # fails in the source too: not ours
+        return sorted(found) if found == set(bad) else None
+    except Exception:
+        return None
+
+
 def _ocr_source(src_p: Path, work: Path, language: str, has_vector: bool,
                 timeout: int = 0, preserve_images: bool = False, pages: int = 0,
                 lang_src: Path = None) -> tuple:
@@ -1865,7 +1922,7 @@ def _ocr_source(src_p: Path, work: Path, language: str, has_vector: bool,
             OCRMYPDF + eargs + ['--language', language, '--optimize', '0', '--output-type',
                                 'pdf', mode, '--quiet', '--jobs', str(jobs), str(src_p),
                                 str(out)],
-            capture_output=True, text=True))
+            capture_output=True, text=True), final=(4,))
     note = enote + f' (lang:{language}'
     # the MODE, not a claim about the outcome: --redo-ocr is chosen to protect the images,
     # and it runs on files that have no text layer to redo at all. Whether this was a first
@@ -1876,6 +1933,12 @@ def _ocr_source(src_p: Path, work: Path, language: str, has_vector: bool,
     note += f', jobs {jobs}' if jobs > 1 else ''
     note += f', retried x{tries - 1}' if tries > 1 else ''
     note += ')'
+    if r is not None and r.returncode == 4 and out.exists() and out.stat().st_size > 0:
+        inherited = _inherited_stream_errors(src_p, out)
+        if inherited:
+            r.returncode = 0
+            note += (f' ({len(inherited)} image stream(s) Pillow cannot decode, passed through '
+                     f'byte-identical from the source)')
     if r is not None and r.returncode == 0 and out.exists() and out.stat().st_size > 0:
         if not donor:
             return out, language, note
@@ -3164,16 +3227,19 @@ def _run_stalled(cmd, progress, stall: int, poll: float = 2.0, **kw):
             raise subprocess.TimeoutExpired(cmd, stall)
 
 
-def _run_retry(fn, attempts: int = 3, backoff: float = 2.0):
+def _run_retry(fn, attempts: int = 3, backoff: float = 2.0, final=()):
     """Call fn() and retry a CRASH (an exception or a non-zero return code) a few times —
     transient native-library crashes and file locks usually succeed on a retry. A STALL
     (TimeoutExpired) is never retried: a hung or genuinely slow step behaves the same way
-    the second time, so retrying only burns the time again. Returns (result, tries)."""
+    the second time, so retrying only burns the time again. Nor is a return code in `final`:
+    a verdict on the finished output, such as ocrmypdf's 4 ("produced an invalid PDF"), comes
+    out the same on every run (measured: three full OCR passes of a 413-page manual, same
+    stream rejected each time). Returns (result, tries)."""
     last = None
     for i in range(1, attempts + 1):
         try:
             r = fn()
-            if getattr(r, 'returncode', 0) == 0:
+            if getattr(r, 'returncode', 0) == 0 or getattr(r, 'returncode', 0) in final:
                 return r, i
             last = r
         except subprocess.TimeoutExpired:
@@ -3420,6 +3486,47 @@ def _gs_repair(src_p: Path, work: Path, timeout: int = 0):
 
 def _words(t: str) -> list:
     return re.findall(r'[^\W\d_]{3,}', (t or '').lower())
+
+
+def _source_layer_unread(src_p: Path, idxs, src_words: Counter, out_words: Counter):
+    """(source_match, output_match) when the SOURCE's own text layer never read its pages and
+    ours does, else None. Asked only after a low text recall, before failing the file on it.
+
+    The recall check scores our layer against the source's, which is only a fair test if the
+    source's layer is the text the pages show. Measured on a 44-page 1985 body shop manual
+    scanned upside down and stored with /Rotate 180: the scanner's OCR read the stored image,
+    so its layer is "JeduInq aql lo acepns" for "surface of the bumper" -- and a correct
+    Tesseract layer scored recall 0.00 against it and the file was FAILED, original kept,
+    unsearchable. Losing text a page never showed is not damage this run did.
+
+    So the sampled source pages are rendered as a viewer shows them (Ghostscript honours
+    /Rotate) and read afresh, and the verdict needs BOTH: the source layer matches under 0.2 of
+    what the pages show, AND our layer matches at least 0.5. A real loss fails the second test;
+    so does a non-Latin book read with the wrong language (the fresh read is Tesseract's default
+    model), so neither can slip through here. Unsure -- no render, too few words -- is None."""
+    import tempfile
+    if not TESS or not idxs:
+        return None
+    seen = Counter()
+    with tempfile.TemporaryDirectory(prefix='owm_layer_') as td:
+        for i in idxs:
+            png = Path(td) / f'p{i}.png'
+            if not _render_page_gray(src_p, i + 1, png, 200, timeout=120):
+                return None
+            try:
+                r = subprocess.run([TESS, str(png), 'stdout'], capture_output=True,
+                                   text=True, encoding='utf-8', errors='replace', timeout=300)
+            except Exception:
+                return None
+            seen.update(_words(r.stdout))
+    if sum(seen.values()) < 50:
+        return None
+
+    def match(words: Counter) -> float:
+        tot = sum(words.values())
+        return sum(min(n, seen[w]) for w, n in words.items()) / tot if tot else 0.0
+    src_m, out_m = match(src_words), match(out_words)
+    return (src_m, out_m) if src_m < 0.2 and out_m >= 0.5 else None
 
 
 def _sampled_text(pdf: Path, idxs) -> tuple:
@@ -3673,8 +3780,13 @@ def _audit_output(out_p: Path, expect_pages, src_p: Path = None,
         recall = sum(min(n, wa[w]) for w, n in wb.items()) / sum(wb.values())
         excl = f' ({len(skip)} of {len(idxs)} pages unreadable, excluded)' if skip else ''
         if recall < 0.5:
-            return f'searchable text lost (word recall {recall:.2f}){excl}', ''
-        if recall < 0.8:
+            unread = _source_layer_unread(src_p, usable, wb, wa)
+            if unread is None:
+                return f'searchable text lost (word recall {recall:.2f}){excl}', ''
+            warn.append(f'source text layer did not read its own pages (it matches '
+                        f'{unread[0]:.2f} of what they show, the new layer {unread[1]:.2f}); '
+                        f'replaced')
+        elif recall < 0.8:
             warn.append(f'text recall {recall:.2f}{excl}')
         elif skip:
             warn.append(f'text recall {recall:.2f}{excl}')
@@ -3969,6 +4081,26 @@ def _open_pdf(pdf_path: Path, **kw):
         except pikepdf.PasswordError as ex:
             last = ex
     raise last
+
+
+def _flattentree_source(src_p: Path, work: Path) -> tuple:
+    """(path_to_read, report, error). Returns `src_p` untouched unless qpdf refuses the file's page
+    tree as too deeply nested; then reads a copy whose pages all hang off the root /Pages node.
+
+    It runs FIRST, before the decrypt: every pass after it opens the file with pikepdf, and on such a
+    file each of them gives up -- the decrypt reads it as unreadable, the page count comes back 0,
+    and the file was failed as "source page count unknown (no reader could open it)" although MuPDF
+    and Ghostscript read it fine. Measured on a 391-page scanned bulletin collection: leaves at depth
+    170 under 191 intermediate nodes. `pdfrepair.flatten_page_tree` has what changes and its audit."""
+    if not pdfrepair.is_deep_page_tree(src_p):
+        return src_p, None, None
+    out = work / 'flattened' / src_p.name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        rep = pdfrepair.flatten_page_tree(src_p, out)
+    except Exception as ex:
+        return src_p, None, f'page tree too deeply nested and could not be flattened: {ex}'
+    return out, rep, None
 
 
 def _decrypt_source(src_p: Path, work: Path) -> tuple:
@@ -5151,6 +5283,11 @@ def _compress_one(src: str, dest: str, dpi: int,
         # with text extraction and accessibility still withheld. A restricted file in a
         # searchable archive defeats the point of the archive, and which lane a file happens
         # to take is no reason for it to stay locked.
+        # A page tree qpdf refuses is flattened before ANY pass opens the file (`_flattentree_source`).
+        # Like the passes below it only rebinds what we read, and the flat copy forces the write.
+        src_p, ft_res, fterr = _flattentree_source(src_p, work)
+        if fterr:
+            return {'src': src_p.name, 'orig': orig, 'new': 0, 'err': fterr + ' — original kept'}
         if decrypt:
             src_p, decrypted, derr = _decrypt_source(src_p, work)
             if derr:
@@ -5159,6 +5296,9 @@ def _compress_one(src: str, dest: str, dpi: int,
         # file beyond its images, so it is stated on every path that ships one. A run must
         # never silently hand back a file whose restrictions it removed.
         dnote = ' (decrypted: owner permission flags dropped)' if decrypted else ''
+        if ft_res:
+            dnote += (f" (page tree flattened: {ft_res['nodes']} nested /Pages nodes, "
+                      f"depth {ft_res['depth']})")
         # THEN de-watermark, for the reasons in `_dewatermark_source` — chiefly that the
         # raster lane is about to turn these pages into images, after which the stamp is
         # pixels. Like the decrypt above it only rebinds what we READ.
@@ -5172,7 +5312,7 @@ def _compress_one(src: str, dest: str, dpi: int,
         # decrypted source is exactly that, so it counts from the start. Without it, every
         # in-place file that took a "left untouched" lane went back encrypted while its row
         # said "decrypted" (measured: 929 of 3,888 GSIC PDFs in one manual, 2026-11-17).
-        dewatermarked = decrypted or bool(wm_res and wm_res.get('pages'))
+        dewatermarked = decrypted or bool(ft_res) or bool(wm_res and wm_res.get('pages'))
         dnote += pdfwatermark.note_for(wm_res)
         # THEN the box spaces, for the reasons in `_fixspaces_source`. Same contract: it only
         # rebinds what we READ, and a rewrite it made forces the write below exactly as a
