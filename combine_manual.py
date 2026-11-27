@@ -908,7 +908,8 @@ def part_outline(pdf: Path) -> list:
     The raw outline items are read, not pypdf's `outline`, because pypdf resolves no /GoToR: on
     those discs a chapter's own procedures are /GoToR actions naming the chapter file itself, and
     pypdf found 4 of the 208 in one chapter -- 16 of 1,138 in the whole MS50 book. A /GoToR naming
-    any OTHER file is still left out."""
+    any OTHER file is still left out, and so is an entry whose action chains (/Next) to another
+    file or a web address: its first action only stages the jump."""
     out = []
     try:
         r = PdfReader(win_long(pdf))
@@ -931,12 +932,39 @@ def part_outline(pdf: Path) -> list:
                 return page_of.get(first.idnum)
             return int(first) if isinstance(first, (int, NumberObject)) else None
 
+        def leaves(a):
+            """True when an action's /Next chain opens another file or a web address."""
+            todo, seen = [a.get('/Next')], set()
+            while todo:
+                n = todo.pop()
+                n = n.get_object() if n is not None else None
+                if isinstance(n, (list, ArrayObject)):
+                    todo.extend(n)
+                    continue
+                if not isinstance(n, DictionaryObject) or id(n) in seen:
+                    continue
+                seen.add(id(n))
+                if n.get('/S') in ('/GoToR', '/Launch', '/URI'):
+                    f = n.get('/F')
+                    f = f.get_object() if f is not None else None
+                    if isinstance(f, DictionaryObject):
+                        f = f.get('/UF') or f.get('/F')
+                    if n.get('/S') == '/URI' or f is None or Path(str(f).replace('\\', '/')).name.lower() != own_name:
+                        return True
+                todo.append(n.get('/Next'))
+            return False
+
         def target(item):
             if '/Dest' in item:
                 return page(item['/Dest'])
             a = item.get('/A')
             a = a.get_object() if a is not None else None
             if a is None:
+                return None
+            # An index page's bookmarks, as Acrobat writes them: "/GoTo this page", then (/Next)
+            # "/GoToR GI.pdf". The second action is where the entry goes; merged, the first alone
+            # would send every one of them to the index page (2000 Hyundai Trajet: 16 of 16).
+            if leaves(a):
                 return None
             if a.get('/S') == '/GoTo':
                 return page(a.get('/D'))
