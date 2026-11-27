@@ -50,7 +50,7 @@ combine-manual = "combine_manual:main"
 
 [tool.setuptools]
 py-modules = ["ocrmyworkshopmanual", "scan_candidates", "combine_manual",
-              "pdffonts", "pdflinks", "pdfspaces", "pdfwatermark", "pdfrepair",
+              "pdffonts", "pdflinks", "pdforient", "pdfspaces", "pdfwatermark", "pdfrepair",
               "ocrmypdf_paddle", "ocrmypdf_yomitoku"]
 
 [tool.setuptools.dynamic]
