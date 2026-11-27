@@ -725,6 +725,30 @@ def test_a_parts_own_bookmarks_under_a_dropped_ancestor_stay_under_that_part(tmp
                    (0, '2. Cooling', 4), (1, 'Fluid coupling', 6)]
 
 
+def test_an_index_bookmark_chained_to_another_file_is_left_out(tmp_path):
+    """Acrobat writes an index page's bookmarks as "/GoTo this page" with /Next "/GoToR GI.pdf".
+    The jump is the second action; kept as the first alone, every entry of the 2000 Hyundai
+    Trajet index went to the index page once merged. Left out, like a plain /GoToR elsewhere;
+    a chain that comes back to the file itself, and a plain /GoTo, stay."""
+    import pikepdf
+    p = _pdf(tmp_path / 'index.pdf', npages=2)
+    with pikepdf.open(p, allow_overwriting_input=True) as pdf:
+        here = lambda i: pikepdf.Array([pdf.pages[i].obj, pikepdf.Name.Fit])
+        with pdf.open_outline() as ol:
+            for title, nxt in (('GI', pikepdf.Dictionary(S=pikepdf.Name.GoToR, F=pikepdf.String('GI.pdf'),
+                                                          D=pikepdf.Array([0, pikepdf.Name.Fit]))),
+                               ('Web', [pikepdf.Dictionary(S=pikepdf.Name.URI, URI=pikepdf.String('https://x'))]),
+                               ('Self', pikepdf.Dictionary(S=pikepdf.Name.GoToR, F=pikepdf.String('INDEX.PDF'),
+                                                            D=here(1))),
+                               ('Plain', None)):
+                a = pikepdf.Dictionary(S=pikepdf.Name.GoTo, D=here(1))
+                if nxt is not None:
+                    a.Next = nxt
+                ol.root.append(pikepdf.OutlineItem(title, action=a))
+        pdf.save(p)
+    assert CM.part_outline(p) == [(0, 'Self', 1), (0, 'Plain', 1)]
+
+
 def test_a_parts_single_root_on_its_first_page_is_not_repeated_under_it(tmp_path):
     """A chapter file whose outline is one root -- the chapter's own title, on its first page --
     with the procedures under it: the root says again what the part's entry says, so the
