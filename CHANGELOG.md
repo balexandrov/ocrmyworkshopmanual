@@ -5,6 +5,24 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — `pdforient.py`: scan pages shown sideways by their `/Rotate` are turned upright
+
+A 140-page body repair manual stored every upright scan under `/Rotate 270`, so it read sideways in
+every viewer, and the OCR pass, which reads a page as a viewer shows it, read nothing: the file was
+FAILED on word recall 0.01, original kept. Before OCR, a spread of up to 8 scan pages (pages painting
+a megapixel image) per stored `/Rotate` is now read by Tesseract orientation detection at 300 dpi,
+and a group is turned only when at least 3 reads of confidence 5+ exist and 80% of them name the same
+turn; then every scan page of the group is turned, so sparse pages (a contents page read 270 at 2.2
+where 90 was right) follow the book. Born-digital pages are never turned; an upright scan stops after
+three confident reads. The note says `page orientation fixed on N pg`. `--no-fix-orientation` turns
+it off.
+
+### Fixed — `combine_manual.py`: index bookmarks chained to another file are left out
+
+Acrobat writes an index page's bookmarks as `/GoTo` this page with `/Next` `/GoToR GI.pdf`. Kept as
+the first action alone, every one of them landed on the index page once merged (16 of 16 on a 2000
+Hyundai Trajet set). Such an entry is now left out, like a plain `/GoToR` to another file.
+
 ### Fixed — a page tree nested past qpdf's limit is flattened first
 
 A 391-page scanned bulletin collection hung its pages 170 levels deep under 191 intermediate

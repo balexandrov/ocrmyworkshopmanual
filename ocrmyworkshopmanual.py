@@ -108,6 +108,7 @@ from pypdf import PdfReader, PdfWriter
 
 import pdffonts
 import pdflinks
+import pdforient
 import pdfrepair
 import pdfspaces
 import pdfwatermark
@@ -4244,6 +4245,47 @@ def _mergefonts_source(src_p: Path, work: Path) -> tuple:
     return out, res, None
 
 
+def _osd_read(src_p: Path, work: Path, index: int):
+    """(rotate, confidence) Tesseract OSD gives page `index` (0-based) as a viewer shows it --
+    Ghostscript honours /Rotate -- or None. 300 dpi: at 100 dpi most pages of a scanned
+    manual were "too few characters", and page 6 of the measured sideways book read as Tamil."""
+    png = work / 'orient' / f'p{index + 1}.png'
+    png.parent.mkdir(parents=True, exist_ok=True)
+    png.unlink(missing_ok=True)       # a stale render must never be read as this page
+    if not _render_page_gray(src_p, index + 1, png, 300, timeout=120):
+        return None
+    try:
+        r = subprocess.run([TESS, str(png), 'stdout', '--psm', '0'], capture_output=True,
+                           text=True, encoding='utf-8', errors='replace', timeout=120)
+    except Exception:
+        return None
+    finally:
+        png.unlink(missing_ok=True)
+    return pdforient.parse_osd(r.stdout)
+
+
+def _orient_source(src_p: Path, work: Path) -> tuple:
+    """(path_to_read, result, error). Returns `src_p` untouched when no group of scan pages
+    reads as turned (see pdforient.py); on an upright scan that costs about three OSD reads
+    per stored /Rotate, and nothing on a born-digital file. A failure here is not a file
+    failure: the source is read unchanged and the row says so."""
+    if not TESS:
+        return src_p, None, 'tesseract not found'
+    try:
+        import pikepdf
+        with pikepdf.open(str(src_p)) as pdf:
+            res = pdforient.plan(pdf, lambda i: _osd_read(src_p, work, i))
+            if not res['groups']:
+                return src_p, res, None
+            out = work / 'oriented' / src_p.name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            res['pages'] = pdforient.apply(pdf, res['groups'])
+            pdf.save(str(out))
+    except Exception as ex:
+        return src_p, None, f'{ex.__class__.__name__}: {ex}'
+    return out, res, None
+
+
 def _replacetext_source(src_p: Path, work: Path) -> tuple:
     """(path_to_read, result, error) for --replace-text. Returns `src_p` untouched when no
     page carries a separable invisible layer. See `_strip_text_layer`."""
@@ -5248,7 +5290,7 @@ def _compress_one(src: str, dest: str, dpi: int,
                   dedupe_images: bool = True, recompress_images: int = RECOMPRESS_IMAGES_Q,
                   decrypt: bool = True, dewatermark: bool = True,
                   fix_spaces: bool = True, merge_fonts: bool = True,
-                  replace_text: bool = False) -> dict:
+                  replace_text: bool = False, fix_orientation: bool = True) -> dict:
     """Render -> classify each page into a PageType -> per-type strategy -> merge -> OCR.
 
     PAGE-TYPE ROUTER: classify_page() sorts each page into LINE/BLANK (bitonal),
@@ -5334,6 +5376,16 @@ def _compress_one(src: str, dest: str, dpi: int,
                 dnote += f' (font-merge scan skipped: {ferr})'
         dnote += pdffonts.note_for(ff_res)
         dewatermarked = dewatermarked or bool(ff_res and ff_res.get('fonts') and not ff_res.get('err'))
+        # THEN turn scan pages whose /Rotate shows them sideways (see pdforient.py). Before any
+        # OCR or render, because both read a page as a viewer shows it: a sideways page is OCR'd
+        # to nothing and the audit then refuses the whole file. Same contract as the passes
+        # above: only what we READ is rebound, and a rewrite forces the write.
+        if fix_orientation and ocr:
+            src_p, or_res, oerr = _orient_source(src_p, work)
+            if oerr and or_res is None:
+                dnote += f' (orientation scan skipped: {oerr})'
+            dnote += pdforient.note_for(or_res)
+            dewatermarked = dewatermarked or bool(or_res and or_res.get('pages'))
         # THEN, with --replace-text, drop the source's own invisible text layer, so every
         # path below sees an image-only scan and OCRs every page (see `_strip_text_layer`).
         # Unlike the passes above, a failure here IS a file failure: the run was asked for a
@@ -6406,6 +6458,12 @@ def main():
                          'become one font, by glyph ID, with no content stream touched. Kept only '
                          'if the file shrank, every page\'s text is identical and a sample renders '
                          'pixel-identical. See pdffonts.py')
+    ap.add_argument('--no-fix-orientation', action='store_true',
+                    help='leave scan pages as their /Rotate shows them. Fixing is ON by default (with '
+                         'OCR): a spread of up to 8 scan pages per stored /Rotate is read by Tesseract '
+                         'orientation detection, and a group is turned only when at least 3 confident '
+                         'reads agree on the same turn (measured: a 140-page manual stored upright '
+                         'under /Rotate 270 showed sideways and OCR read nothing). See pdforient.py')
     ap.add_argument('--no-dewatermark', action='store_true',
                     help='leave a re-distributor stamp in place. Removing it is ON by '
                          'default and costs a page sample on a file that has none. What '
@@ -6723,7 +6781,8 @@ def main():
           f'{"fix-links" if not args.no_fix_links else "links as-is"}, '
           f'{"de-watermark" if not args.no_dewatermark else "watermarks as-is"}, '
           f'{"fix-spaces" if not args.no_fix_spaces else "spaces as-is"}, '
-          f'{"merge-fonts" if not args.no_merge_fonts else "fonts as-is"}'
+          f'{"merge-fonts" if not args.no_merge_fonts else "fonts as-is"}, '
+          f'{"fix-orientation" if not (args.no_fix_orientation or args.no_ocr) else "orientation as-is"}'
           f'{", replace-text" if args.replace_text else ""}')
     # The thresholds that decide compress-vs-keep. They used to be recorded only in the
     # report .log header; with the report being a per-file table, the console is where the
@@ -6833,6 +6892,7 @@ def main():
                                   dewatermark=not args.no_dewatermark,
                                   fix_spaces=not args.no_fix_spaces,
                                   merge_fonts=not args.no_merge_fonts,
+                                  fix_orientation=not args.no_fix_orientation,
                                   replace_text=args.replace_text,
                                   fix_links=not args.no_fix_links,
                                   verbose=args.verbose): (s, d)
