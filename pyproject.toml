@@ -47,11 +47,12 @@ Repository = "https://github.com/balexandrov/ocrmyworkshopmanual"
 ocrmyworkshopmanual = "ocrmyworkshopmanual:main"
 scan-candidates = "scan_candidates:main"
 combine-manual = "combine_manual:main"
+flashpaper = "flashpaper:main"
 
 [tool.setuptools]
 py-modules = ["ocrmyworkshopmanual", "scan_candidates", "combine_manual",
               "pdffonts", "pdflinks", "pdforient", "pdfspaces", "pdfwatermark", "pdfrepair",
-              "ocrmypdf_paddle", "ocrmypdf_yomitoku"]
+              "ocrmypdf_paddle", "ocrmypdf_yomitoku", "flashpaper"]
 
 [tool.setuptools.dynamic]
 version = { attr = "ocrmyworkshopmanual.__version__" }

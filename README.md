@@ -75,6 +75,9 @@ any tree of scanned documents. For each page it decides the right treatment, com
   own; `pdfrepair.py` gives pages back fonts/images/graphics states their content uses but their
   resources lack; `ocrmypdf_paddle.py` and `ocrmypdf_yomitoku.py` are the paddle and yomitoku
   engines as plain OCRmyPDF plugins
+- `flashpaper.py` turns Macromedia FlashPaper `.swf` documents (service-manual discs from the
+  mid-2000s) into vector PDFs with real text, recovering the letters of the fonts FlashPaper
+  stored with scrambled codes
 - Windows right-click menus: compress a PDF, compress a folder in place, combine a folder
 
 ---

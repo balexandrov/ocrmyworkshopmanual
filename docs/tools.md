@@ -90,6 +90,28 @@ gibberish again, so it cannot win. Only the page's resource dictionary changes, 
 at objects already in the file. A page whose `/Contents` points at something that isn't content
 (19 such pages in the same Civic) has lost its content; those are listed, not guessed at.
 
+## FlashPaper documents (`flashpaper.py`)
+
+Some mid-2000s service-manual discs ship every section as a Macromedia FlashPaper `.swf`, which
+only a Flash player (or Ruffle) opens. `flashpaper.py` converts one to a PDF without rasterising
+anything: shapes become paths, text becomes Type3 fonts built from the SWF glyph outlines (real,
+searchable text, no OCR), bitmaps pass through, and mask layers become clip paths.
+
+FlashPaper stores some fonts -- typically the small labels of figures and wiring diagrams --
+with a scrambled code table, so their text would read as nonsense. Build a letter map from all
+of a disc's sections first, then convert each section with it:
+
+```
+python flashpaper.py charmap map.json workdir disc/*/*.swf
+python flashpaper.py convert disc/XX/gi.swf gi.pdf --charmap map.json
+```
+
+`charmap` draws every distinct run set in a scrambled font on its own line, reads the lines
+with Tesseract and gives each glyph the character most readings put in its place, pooled over
+every file given. A glyph the map has no letter for is drawn as a shape and adds no text.
+Combine the section PDFs into one book with `combine_manual.py --plan`, then process it as
+any born-digital PDF.
+
 ## Windows right-click menus
 
 All three `.reg` files write only under `HKEY_CURRENT_USER`, so **no admin rights**; double-click to
