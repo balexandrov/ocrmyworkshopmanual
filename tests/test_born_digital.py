@@ -94,3 +94,61 @@ def test_text_hidden_under_a_later_image_still_does_not_count(tmp_path):
     page = PdfReader(str(tmp_path / 'hidden.pdf')).pages[0]
     assert U.owm._visible_text_chars(page) == 0, \
         'text painted under a full-page image must not veto compression'
+
+
+# ── An image PDF exported at the wrong page size ─────────────────────────────────
+# Measured on a 74-page Honda E07A engine manual (Acrobat "Image Conversion"): 1147x1485 px
+# images on 2295x2970 pt pages. `_largest_image_dpi` divides pixels by page area, read 36 dpi
+# (under VECTOR_DPI_FLOOR), so no page was a scan and none was text, and the whole file was
+# copied as born-digital with no text layer.
+
+def _oversized_image_pdf(path, npages=3, px=(1147, 1485), scale=2.0):
+    import io
+
+    import pikepdf
+    from PIL import Image
+    pdf = pikepdf.Pdf.new()
+    w, h = px
+    buf = io.BytesIO()
+    Image.new('L', px, 255).save(buf, 'JPEG')
+    for _ in range(npages):
+        img = pikepdf.Stream(pdf, buf.getvalue())
+        img.Type, img.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+        img.Width, img.Height, img.BitsPerComponent = w, h, 8
+        img.ColorSpace, img.Filter = pikepdf.Name.DeviceGray, pikepdf.Name.DCTDecode
+        pw, ph = w * scale, h * scale
+        page = pdf.add_blank_page(page_size=(pw, ph))
+        page.Contents = pikepdf.Stream(pdf, f'q {pw} 0 0 {ph} 0 0 cm /Im0 Do Q'.encode())
+        page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=img))
+    pdf.save(str(path))
+    return path
+
+
+def test_an_image_pdf_on_oversized_pages_is_a_scan(tmp_path):
+    pdf = _oversized_image_pdf(tmp_path / 'oversized.pdf')
+    from pypdf import PdfReader
+    assert U.owm._largest_image_dpi(PdfReader(str(pdf)).pages[0]) < U.owm.VECTOR_DPI_FLOOR
+    born, sig = U.owm.looks_born_digital(pdf)
+    assert born is False and sig['scan_pages'] == sig['sampled'], sig
+    assert U.owm._has_vector_pages(pdf) is False
+
+
+def test_a_small_image_on_a_page_is_not_a_bare_image_page(tmp_path):
+    """The guard's other side: a logo-sized image, or a page-shaped image with vector
+    drawing or text beside it, keeps the page on the protected side."""
+    import pikepdf
+    from pypdf import PdfReader
+    pdf = _oversized_image_pdf(tmp_path / 'logo.pdf', npages=1, px=(200, 60), scale=1.0)
+    with pikepdf.open(str(pdf), allow_overwriting_input=True) as p:   # logo on a letter page
+        p.pages[0].MediaBox = [0, 0, 612, 792]
+        p.pages[0].Contents = pikepdf.Stream(p, b'q 200 0 0 60 20 700 cm /Im0 Do Q')
+        p.save()
+    assert U.owm._is_bare_image_page(PdfReader(str(pdf)).pages[0]) is False
+
+    drawn = _oversized_image_pdf(tmp_path / 'drawn.pdf', npages=1)
+    with pikepdf.open(str(drawn), allow_overwriting_input=True) as p:  # vector art over it
+        pg = p.pages[0]
+        art = b' '.join(f'{i} {i} m {i + 300} {i + 900} l S'.encode() for i in range(0, 2000, 40))
+        pg.Contents = pikepdf.Stream(p, pg.Contents.read_bytes() + b'\n' + art)
+        p.save()
+    assert U.owm._is_bare_image_page(PdfReader(str(drawn)).pages[0]) is False

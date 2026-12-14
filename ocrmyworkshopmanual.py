@@ -1070,8 +1070,9 @@ def classify_page(png: Path, page_no: int, src_p: Path, work: Path, dpi: int,
     # text, colour and hyperlinks survive (rasterizing to b&w destroys all three).
     if page is not None:
         try:
-            # no full-page raster -> a born-digital page
-            if _largest_image_dpi(page) < VECTOR_DPI_FLOOR:
+            # no full-page raster -> a born-digital page (a bare image on an oversized
+            # page reads low but is still a scan: `_is_bare_image_page`)
+            if _largest_image_dpi(page) < VECTOR_DPI_FLOOR and not _is_bare_image_page(page):
                 return PageClass(PT_VECTOR, None)
             # OR: real VISIBLE text drawn over a background scan. Rasterising would
             # destroy publisher text that OCR cannot faithfully reproduce, so this page
@@ -2188,7 +2189,8 @@ def _has_vector_pages(pdf: Path, sample: int = 8) -> bool:
         idxs = sorted({round(i * (n - 1) / max(1, k - 1)) for i in range(k)})
         for i in idxs:
             try:
-                if _largest_image_dpi(r.pages[i]) < VECTOR_DPI_FLOOR:
+                pg = r.pages[i]
+                if _largest_image_dpi(pg) < VECTOR_DPI_FLOOR and not _is_bare_image_page(pg):
                     return True
             except Exception:
                 return True                    # unsure -> take the safe mode
@@ -3091,6 +3093,46 @@ def _largest_image_dpi(page, include_strips: bool = True) -> float:
     return max((largest / area_in) ** 0.5, widest / w_in)
 
 
+_BARE_IMAGE_MAX_OPS = 256     # bytes: `q W 0 0 H X Y cm /Im0 Do Q` and a little slack
+_BARE_IMAGE_ASPECT_TOL = 0.03
+
+
+def _is_bare_image_page(page) -> bool:
+    """True when the page is ONE image placed over the page and nothing else: no font, no
+    form, a content stream too short to draw anything but that image, and the image shaped
+    like the page.
+
+    Such a page is a scan whatever its DPI reads. `_largest_image_dpi` divides pixels by the
+    page area, so an image PDF exported at the wrong page size under-reads: measured on a
+    74-page Honda E07A engine manual (Acrobat "Image Conversion"), 1147x1485 px images on
+    2295x2970 pt pages read 36 dpi, under VECTOR_DPI_FLOOR, so no page counted as a scan, none
+    as text, and the file was copied as born-digital with no text layer. Nothing on such a
+    page can be damaged by rasterising it: there is no type and no vector art, only the image."""
+    try:
+        res = page.get('/Resources')
+        res = res.get_object() if res is not None else None
+        if res is None or res.get('/Font'):
+            return False
+        xo = res.get('/XObject')
+        xo = xo.get_object() if xo is not None else None
+        if not xo or len(xo) != 1:
+            return False
+        img = next(iter(xo.values())).get_object()
+        if img.get('/Subtype') != '/Image':
+            return False
+        if len(page.get_contents().get_data()) > _BARE_IMAGE_MAX_OPS:
+            return False
+        w, h = int(img.get('/Width', 0)), int(img.get('/Height', 0))
+        mb = page.mediabox
+        pw, ph = float(mb.width), float(mb.height)
+        if not (w and h and pw and ph):
+            return False
+        a, b = w / h, pw / ph                # either way round: the cm may turn the image
+        return abs(a - b) <= _BARE_IMAGE_ASPECT_TOL * b or abs(h / w - b) <= _BARE_IMAGE_ASPECT_TOL * b
+    except Exception:
+        return False
+
+
 def looks_born_digital(src_p: Path, scan_fraction: float = 0.5,
                        sample: int = 8, min_chars: int = 100, dpi_floor: int = 50):
     """SAFETY heuristic: is this a born-digital (vector/text) PDF rather than a scan?
@@ -3142,7 +3184,7 @@ def looks_born_digital(src_p: Path, scan_fraction: float = 0.5,
         visible = _visible_text_chars(page, min_chars, ts.boiler)
         if visible >= min_chars:
             text += 1
-        elif ts.dpi.get(i, 0.0) >= dpi_floor:
+        elif ts.dpi.get(i, 0.0) >= dpi_floor or _is_bare_image_page(page):
             scan += 1
         elif ts.net.get(i, 0) >= min_chars:
             text += 1
