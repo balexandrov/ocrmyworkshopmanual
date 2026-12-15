@@ -772,6 +772,7 @@ def _validate_numeric_args(args) -> str:
         (args.dpi > 0, '--dpi must be > 0'),
         (args.workers >= 1, '--workers must be >= 1'),
         (1 <= args.jpeg_quality <= 100, '--jpeg-quality must be between 1 and 100'),
+        (0 <= args.reencode_jpeg <= 100, '--reencode-jpeg must be between 0 (off) and 100'),
         (args.sauvola_k > 0, '--sauvola-k must be > 0'),
         (args.min_size >= 0, '--min-size must be >= 0'),
         (0.0 <= args.photo_threshold <= 1.0, '--photo-threshold must be between 0 and 1'),
@@ -4601,6 +4602,10 @@ _IMG_JPEG_MIN_PSNR = 30.0
 # Single filters whose decoded output is plain samples we can re-encode. A chain, or an
 # image codec (DCT, JPX, JBIG2, CCITT), is left exactly as it is.
 _IMG_REENCODE_FILTERS = ('None', '/FlateDecode', '/LZWDecode', '/RunLengthDecode')
+# --reencode-jpeg: an image ALREADY stored as JPEG is re-encoded only when that saves at
+# least a quarter (the raster path's own --min-savings default): a second JPEG generation is
+# a real loss, so it has to buy a real saving, not a rounding error.
+_IMG_DCT_MAX_RATIO = 0.75
 
 
 def _image_key(o, canon: dict):
@@ -4701,9 +4706,20 @@ def _image_components(o) -> int:
     return 0
 
 
-def _recompress_images(pdf, quality: int, skip=frozenset()) -> dict:
+def _recompress_images(pdf, quality: int, skip=frozenset(), dct_quality: int = 0) -> dict:
     """Re-encode losslessly-stored 8-bit gray/RGB image XObjects as baseline JPEG. LOSSY;
-    on by default at q85 (the `full` level of --born-digital).
+    on by default at q85 (the `full` level of --born-digital). `quality` 0 skips them.
+
+    `dct_quality` > 0 (--reencode-jpeg, off by default) also re-encodes images already
+    stored as a single /DCTDecode, at that quality, under the same exclusions and the same
+    PSNR floor (against the decoded original JPEG), kept only when _IMG_DCT_MAX_RATIO of the
+    old size or less. For a page scan the born-digital check correctly refuses to rasterise
+    because it carries real visible text: measured on an 863-page scanned Honda service
+    manual whose AI English translation is drawn as visible text in an optional-content
+    layer over each JPEG page scan (2000-2400 px wide, ~860 KB a page, 710 MB): copied
+    untouched as born-digital, while re-encoding six sample page images at q60 kept 30% of
+    their bytes. Rasterising would flatten the switchable layer; re-encoding only the image
+    keeps the layer, the text and every placement.
 
     Left alone, by construction:
       * anything used as an /SMask or /Mask -- alpha and stencils must stay exact;
@@ -4732,7 +4748,8 @@ def _recompress_images(pdf, quality: int, skip=frozenset()) -> dict:
                 m = o.get(k)
                 if isinstance(m, pikepdf.Stream):
                     masks.add(m.objgen)
-    st = {'images': 0, 'jpeg': 0, 'before': 0, 'after': 0, 'kept': 0, 'min_psnr': None}
+    st = {'images': 0, 'jpeg': 0, 'before': 0, 'after': 0, 'kept': 0, 'min_psnr': None,
+          'dct': 0}
     for o in pdf.objects:
         if (not isinstance(o, pikepdf.Stream) or o.get('/Subtype') != '/Image'
                 or o.objgen in skip):
@@ -4742,24 +4759,36 @@ def _recompress_images(pdf, quality: int, skip=frozenset()) -> dict:
                 or o.get('/Decode') is not None or int(o.get('/BitsPerComponent', 0)) != 8):
             continue
         nc = _image_components(o)
-        if not nc or str(o.get('/Filter')) not in _IMG_REENCODE_FILTERS:
+        flt = str(o.get('/Filter'))
+        dct = flt == '/DCTDecode'
+        if not nc or not ((quality and flt in _IMG_REENCODE_FILTERS) or (dct_quality and dct)):
             continue
         w, h = int(o.get('/Width', 0)), int(o.get('/Height', 0))
         if w * h < _IMG_JPEG_MIN_PIXELS:
             continue
-        old = len(o.read_raw_bytes())
+        raw = o.read_raw_bytes()
+        old = len(raw)
         try:
-            data = o.read_bytes()
+            if dct:
+                # PIL decodes the JPEG itself; anything that is not plainly the gray/RGB
+                # picture the dictionary declares (CMYK/YCCK, another size) stays as it is.
+                src = Image.open(io.BytesIO(raw))
+                src.load()
+                if src.size != (w, h) or src.mode != ('L' if nc == 1 else 'RGB'):
+                    continue
+                a = np.asarray(src, dtype=np.uint8).reshape(h, w, nc)
+            else:
+                data = o.read_bytes()
+                if len(data) < w * h * nc:
+                    continue
+                a = np.frombuffer(data, np.uint8)[: w * h * nc].reshape(h, w, nc)
         except Exception:
             continue                      # undecodable: leave it exactly as it is
-        if len(data) < w * h * nc:
-            continue
-        a = np.frombuffer(data, np.uint8)[: w * h * nc].reshape(h, w, nc)
         im = Image.fromarray(a[..., 0] if nc == 1 else a, 'L' if nc == 1 else 'RGB')
         buf = io.BytesIO()
-        im.save(buf, 'JPEG', quality=quality, optimize=True)
+        im.save(buf, 'JPEG', quality=dct_quality if dct else quality, optimize=True)
         new = buf.getvalue()
-        if len(new) >= old * _IMG_JPEG_MAX_RATIO:
+        if len(new) >= old * (_IMG_DCT_MAX_RATIO if dct else _IMG_JPEG_MAX_RATIO):
             st['kept'] += 1
             continue
         back = np.asarray(Image.open(io.BytesIO(new)), dtype=np.float32).reshape(h, w, nc)
@@ -4773,6 +4802,7 @@ def _recompress_images(pdf, quality: int, skip=frozenset()) -> dict:
             if k in o.stream_dict:
                 del o.stream_dict[k]
         st['jpeg'] += 1
+        st['dct'] += dct
         st['before'] += old
         st['after'] += len(new)
         st['min_psnr'] = psnr if st['min_psnr'] is None else min(st['min_psnr'], psnr)
@@ -4825,7 +4855,7 @@ def lossless_rewrite(src_p: Path, out_p: Path, strip_xmp: bool = True,
                      zopfli: bool = False, workers: int = 1,
                      min_savings: float = LOSSLESS_MIN_SAVINGS,
                      progress=None, decrypt: bool = True, dedupe_images: bool = True,
-                     jpeg_quality: int = RECOMPRESS_IMAGES_Q) -> dict:
+                     jpeg_quality: int = RECOMPRESS_IMAGES_Q, reencode_jpeg: int = 0) -> dict:
     """Rewrite a born-digital PDF smaller without changing what any page draws.
 
     Returns {'ok': bool, 'new': bytes_or_0, 'note': str, 'skip': str, 'stats': {...}}.
@@ -4842,7 +4872,7 @@ def lossless_rewrite(src_p: Path, out_p: Path, strip_xmp: bool = True,
     import pikepdf
     orig = src_p.stat().st_size
     stats = {}
-    exact = not jpeg_quality
+    exact = not (jpeg_quality or reencode_jpeg)
     base = _lossless_fingerprint(src_p, exact)
     if base is None:
         # Distinguish "locked" from "corrupt": both fail the fingerprint, but only one of them
@@ -4885,9 +4915,10 @@ def lossless_rewrite(src_p: Path, out_p: Path, strip_xmp: bool = True,
                     merged = stats['dedupe'].pop('merged')
                 except Exception as ex:
                     stats['dedupe_error'] = repr(ex)[:120]
-            if jpeg_quality:
-                stats['jpeg'] = _recompress_images(p, jpeg_quality, merged)
+            if jpeg_quality or reencode_jpeg:
+                stats['jpeg'] = _recompress_images(p, jpeg_quality, merged, reencode_jpeg)
                 stats['jpeg']['quality'] = jpeg_quality
+                stats['jpeg']['dct_quality'] = reencode_jpeg
             if zopfli:
                 stats['zopfli'] = _zopfli_streams(p, workers, progress)
             # compress_streams=True is REQUIRED even after zopfli, and its interaction with
@@ -4952,8 +4983,12 @@ def _lossless_note(orig: int, new: int, stats: dict) -> str:
     bits = [f'{"rewrite" if lossy else "lossless rewrite"}: {mb(orig):.2f} -> {mb(new):.2f} MB '
             f'({100 * (1 - new / orig):.0f}% smaller)']
     if lossy:
-        bits.append(f'LOSSY: {j["jpeg"]}/{j["images"]} images re-encoded as JPEG '
-                    f'q{j["quality"]} {mb(j["before"]):.1f} -> {mb(j["after"]):.1f} MB '
+        dct = j.get('dct', 0)
+        how = ' and '.join(x for x in (
+            f'{j["jpeg"] - dct} lossless as JPEG q{j["quality"]}' if j['jpeg'] - dct else '',
+            f'{dct} JPEG again at q{j.get("dct_quality")}' if dct else '') if x)
+        bits.append(f'LOSSY: {j["jpeg"]}/{j["images"]} images re-encoded ({how}) '
+                    f'{mb(j["before"]):.1f} -> {mb(j["after"]):.1f} MB '
                     f'(min PSNR {j["min_psnr"]} dB); text and vectors untouched')
     d = stats.get('dedupe')
     if d and d['objects']:
@@ -5330,6 +5365,7 @@ def _compress_one(src: str, dest: str, dpi: int,
                   lossless_min_savings: float = LOSSLESS_MIN_SAVINGS,
                   lossless_min_mb: float = None,
                   dedupe_images: bool = True, recompress_images: int = RECOMPRESS_IMAGES_Q,
+                  reencode_jpeg: int = 0,
                   decrypt: bool = True, dewatermark: bool = True,
                   fix_spaces: bool = True, merge_fonts: bool = True,
                   replace_text: bool = False, fix_orientation: bool = True) -> dict:
@@ -5519,7 +5555,8 @@ def _compress_one(src: str, dest: str, dpi: int,
                     zopfli=lossless_zopfli,
                     workers=_ocr_jobs_budget(copy_from, src_pages) if lossless_zopfli else 1,
                     min_savings=lossless_min_savings, decrypt=decrypt,
-                    dedupe_images=dedupe_images, jpeg_quality=recompress_images)
+                    dedupe_images=dedupe_images, jpeg_quality=recompress_images,
+                    reencode_jpeg=reencode_jpeg)
                 lnote, lstats, lskip = lres['note'], lres['stats'], lres['skip']
                 lossy = bool((lstats.get('jpeg') or {}).get('jpeg'))
                 if lres['ok']:
@@ -6553,6 +6590,13 @@ def main():
                          '--min-compress-mb is). Lower it to sweep small born-digital files '
                          'without letting the RASTER path re-image small scans -- the two floors '
                          'price different risks. Measured on 200 sampled sub-5 MB manuals: -17%%')
+    ap.add_argument('--reencode-jpeg', type=int, default=0, metavar='Q',
+                    help='born-digital files only: also re-encode images already stored as JPEG, '
+                         'at quality Q, keeping each only when at least 25%% smaller and still '
+                         'PSNR >= 30 dB (default 0 = off: a second JPEG generation is a real loss). '
+                         'For a page scan carrying visible text the born-digital check will not '
+                         'rasterise -- a translation layer drawn over each scan: 30%% of the image '
+                         'bytes at Q=60, layer and text untouched. Needs --born-digital lossless or more')
     ap.add_argument('--dpi', type=int, default=200, help='render dpi (default 200; good speed/quality)')
     ap.add_argument('--workers', type=int, default=_default_workers(),
                     help='parallel worker processes (default: one per PHYSICAL core — the '
@@ -6685,6 +6729,7 @@ def main():
         print('ERROR: --born-digital max needs the `zopfli` package (pip install zopfli)',
               file=sys.stderr); sys.exit(1)
     bd = born_digital_options(args.born_digital)
+    bd['reencode_jpeg'] = args.reencode_jpeg if bd['lossless'] else 0
     if args.from_list and args.src:
         print('ERROR: pass EITHER a src OR --from-list, not both', file=sys.stderr); sys.exit(1)
     if not args.from_list and not args.src:

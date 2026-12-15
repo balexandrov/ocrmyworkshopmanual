@@ -645,3 +645,69 @@ def test_preview_mentions_recompress_by_default(born_imgs):
                           ocr=False)
     assert res['action'] == 'born_digital', res
     assert 'as JPEG q85' in res['note'], res['note']
+
+
+# ── --reencode-jpeg: a page scan already stored as JPEG, under visible text ──
+
+def _scan_jpeg_pdf(path, quality, w=1200, h=1600):
+    """The shape that motivated --reencode-jpeg: a born-digital PDF (visible text, so never
+    rasterised) whose page also draws a full-page RGB scan stored as a high-quality JPEG."""
+    import io
+    import numpy as np
+    from PIL import Image
+    src = U.make_born_digital_pdf(path, npages=1)
+    rng = np.random.default_rng(7)
+    y, x = np.mgrid[0:h, 0:w]
+    g = (225 + 20 * np.sin(x / 41.0) * np.cos(y / 33.0)).astype(np.float32)
+    g[(x % 97 < 3) | (y % 61 < 2)] = 30                      # ruled lines and lettering-dark strokes
+    a = np.clip(np.stack([g + rng.normal(0, 3, g.shape)] * 3, -1), 0, 255).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(a, 'RGB').save(buf, 'JPEG', quality=quality)
+    with pikepdf.open(str(src), allow_overwriting_input=True) as p:
+        img = p.make_stream(buf.getvalue())
+        img.stream_dict.update(pikepdf.Dictionary(Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Image,
+                               Width=w, Height=h, ColorSpace=pikepdf.Name.DeviceRGB,
+                               BitsPerComponent=8, Filter=pikepdf.Name.DCTDecode))
+        p.pages[0].obj['/Resources']['/XObject'] = pikepdf.Dictionary(Scan=img)
+        p.pages[0].contents_add(p.make_stream(b'q 300 0 0 400 0 0 cm /Scan Do Q'), prepend=True)
+        p.save(str(src))
+    return src, len(buf.getvalue())
+
+
+def test_existing_jpeg_left_alone_by_default(tmp_path):
+    """Off by default: the full level never touches an image already stored as JPEG."""
+    src, n = _scan_jpeg_pdf(tmp_path / 'scan.pdf', 95)
+    before = [b for f, b, _ in _images(src).values()]
+    res = owm.lossless_rewrite(src, tmp_path / 'out.pdf', min_savings=0.0)
+    if res['ok']:
+        assert [b for f, b, _ in _images(tmp_path / 'out.pdf').values()] == before
+    assert not (res['stats'].get('jpeg') or {}).get('jpeg'), res['stats']
+
+
+def test_reencode_jpeg_shrinks_the_scan_and_keeps_the_page(tmp_path):
+    """--reencode-jpeg 60: the q95 scan is JPEG'd again, smaller by a quarter or more, same
+    size and colour space; page content streams (the visible text) are untouched; the note
+    names the second generation."""
+    src, n = _scan_jpeg_pdf(tmp_path / 'scan.pdf', 95)
+    before_pages = _decoded_pages(src)
+    out = tmp_path / 'out.pdf'
+    res = owm.lossless_rewrite(src, out, min_savings=0.01, reencode_jpeg=60)
+    assert res['ok'], res
+    j = res['stats']['jpeg']
+    assert j['dct'] == 1 and j['jpeg'] == 1, j
+    assert j['after'] <= j['before'] * owm._IMG_DCT_MAX_RATIO, j
+    assert j['min_psnr'] >= owm._IMG_JPEG_MIN_PSNR, j
+    assert _decoded_pages(out) == before_pages, 'page content changed'
+    assert 'JPEG again at q60' in res['note'] and 'LOSSY' in res['note'], res['note']
+    with pikepdf.open(str(out)) as p:
+        x = p.pages[0].obj['/Resources']['/XObject']['/Scan']
+        assert x.Filter == '/DCTDecode' and x.Width == 1200 and x.Height == 1600
+        assert x.ColorSpace == '/DeviceRGB'
+
+
+def test_reencode_jpeg_keeps_a_jpeg_that_would_not_shrink_enough(tmp_path):
+    """A scan already at the target quality is not worth a second generation: kept, counted."""
+    src, n = _scan_jpeg_pdf(tmp_path / 'scan.pdf', 60)
+    with pikepdf.open(str(src)) as p:
+        st = owm._recompress_images(p, 0, dct_quality=60)
+    assert st['jpeg'] == 0 and st['kept'] == 1, st
