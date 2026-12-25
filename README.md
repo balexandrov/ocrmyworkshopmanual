@@ -71,7 +71,7 @@ any tree of scanned documents. For each page it decides the right treatment, com
 **Companion tools** — [tools](docs/tools.md)
 - `combine_manual.py` merges loose page images/PDFs into one manual; `scan_candidates.py` ranks
   folders worth compressing; `helpers/` builds work lists, audits a pass and promotes results
-- `pdflinks.py`, `pdfmeta.py`, `pdfspaces.py`, `pdffonts.py`, `pdfwatermark.py` run each clean-up stage on its
+- `pdflinks.py`, `pdfmeta.py`, `pdfunicode.py`, `pdfspaces.py`, `pdffonts.py`, `pdfwatermark.py` run each clean-up stage on its
   own; `pdfrepair.py` gives pages back fonts/images/graphics states their content uses but their
   resources lack; `ocrmypdf_paddle.py` and `ocrmypdf_yomitoku.py` are the paddle and yomitoku
   engines as plain OCRmyPDF plugins

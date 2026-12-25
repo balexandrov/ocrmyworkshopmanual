@@ -5,6 +5,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — `pdfunicode.py`: give back text stored as glyph numbers
+
+The Windows PostScript driver embeds fonts (`MSTT31c...`) coded by glyph number with no character map: the
+page looks right, but "MB991610" is stored as `0%<<4943` and nothing can search it. The codes follow the
+standard Macintosh glyph order, so the exact text comes back by adding maps, with no OCR and no change to
+the page. Measured on a 374-page supplement: 187 fonts, all of its text.
+
 ### Fixed — a lossless rewrite is no longer refused over empty document-info entries
 
 Bulletins whose `/Info` holds `/Subject null` were copied unshrunk with "document info differ": the

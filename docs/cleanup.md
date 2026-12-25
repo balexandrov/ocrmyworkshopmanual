@@ -12,6 +12,7 @@ report by default, `--apply` to rewrite.
 - [Re-distributor stamps](#re-distributor-stamps)
 - [Box spaces](#box-spaces)
 - [Per-page font subsets (`pdffonts.py`)](#per-page-font-subsets-pdffontspy)
+- [Text stored as glyph numbers (`pdfunicode.py`)](#text-stored-as-glyph-numbers-pdfunicodepy)
 - [Lines a caller names (`pdfwatermark.py --strip-line`)](#lines-a-caller-names-pdfwatermarkpy---strip-line)
 
 ## Encrypted PDFs
@@ -133,6 +134,15 @@ draws it and the merged font's IDs are the face's own. Font dictionaries keep th
 `/Encoding`; no content stream is touched. The rewrite is kept only if the file got smaller, every
 page's text is identical and a spread of pages renders pixel-identical. On the chapter above:
 29.3 → 11.1 MB.
+
+## Text stored as glyph numbers (`pdfunicode.py`)
+
+The Windows PostScript driver embeds TrueType fonts (`MSTT31c...`) whose codes are glyph numbers, with
+no `/Encoding` and no `/ToUnicode`: the page looks right, its text reads `0%<<4943` for "MB991610", and
+nothing can search it. The numbers follow the standard Macintosh glyph order, so `pdfunicode.py` adds the
+missing maps and the exact text comes back without OCR. It runs on its own (report by default, `--apply`
+to rewrite) and keeps the source unless the page count is unchanged, sample pages render pixel for pixel
+as before, and the text reads better than it did.
 
 ## Lines a caller names (`pdfwatermark.py --strip-line`)
 
