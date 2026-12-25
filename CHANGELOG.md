@@ -5,6 +5,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — a lossless rewrite is no longer refused over empty document-info entries
+
+Bulletins whose `/Info` holds `/Subject null` were copied unshrunk with "document info differ": the
+save drops null entries, which mean the same as absent ones, and the check counted them as lost.
+
 ### Added — `--clear-metadata` / `pdfmeta.py`: leave nothing about who made the file
 
 Manufacturer bulletins carried staff IDs as their author, and thousands of figure PDFs an Illustrator

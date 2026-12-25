@@ -4383,7 +4383,8 @@ def _lossless_fingerprint(pdf_path: Path, exact_images: bool = True) -> dict:
                     return sum(1 + _cnt(i.children) for i in items)
                 fp['outline'] = _cnt(ol.root)
             fp['dests'] = '/Names' in p.Root
-            fp['docinfo'] = ({str(k): str(v) for k, v in p.docinfo.items()}
+            # A null entry IS an absent one (ISO 32000, 7.3.7) and qpdf drops it on save.
+            fp['docinfo'] = ({str(k): str(v) for k, v in p.docinfo.items() if v is not None}
                              if p.trailer.get('/Info') is not None else {})
             # Parsed FIELDS, never bytes: pikepdf renormalises the packet on save (measured
             # 3,555 -> 1,461 bytes on the WRX manual, dropping only whitespace padding and

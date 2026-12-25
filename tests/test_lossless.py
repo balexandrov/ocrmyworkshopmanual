@@ -154,6 +154,23 @@ def test_verify_catches_a_changed_document(tmp_path):
     assert bad and 'page count' in bad, bad
 
 
+def test_null_document_info_entries_are_not_a_loss(born, tmp_path):
+    src = tmp_path / 'nulls.pdf'
+    with pikepdf.open(born) as p:
+        p.docinfo['/Title'] = 'Bulletin'
+        p.docinfo['/Subject'] = 'NULLME'
+        p.save(src, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+    d = src.read_bytes()
+    assert d.count(b'(NULLME)') == 1
+    src.write_bytes(d.replace(b'(NULLME)', b'null    '))
+    out = tmp_path / 'out.pdf'
+    with pikepdf.open(src) as p:
+        p.save(out)
+    base = owm._lossless_fingerprint(src)
+    assert base['docinfo'] == {'/Title': 'Bulletin'}
+    assert owm._lossless_verify(base, out) == ''
+
+
 def test_verify_catches_altered_page_content(born, tmp_path):
     """Same page count, same everything countable — different drawing. Must be caught."""
     base = owm._lossless_fingerprint(born)
