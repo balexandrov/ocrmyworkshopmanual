@@ -35,6 +35,12 @@ def made(tmp_path):
     return p
 
 
+def info_keys(p):
+    """How many the file holds: pikepdf versions differ in what they add on saving."""
+    with pikepdf.open(p) as pdf:
+        return len(pdf.docinfo)
+
+
 def assert_clear(p):
     raw = p.read_bytes()
     assert b'someone' not in raw and b'xpacket' not in raw
@@ -44,8 +50,9 @@ def assert_clear(p):
 
 
 def test_all_metadata_goes_and_the_rest_stays(made):
+    n = info_keys(made)
     st, err = pdfmeta.clear_file(made)
-    assert err == '' and st == {'info': 2, 'xmp': 3, 'private': 2}
+    assert n >= 2 and err == '' and st == {'info': n, 'xmp': 3, 'private': 2}
     assert_clear(made)
     with pikepdf.open(made) as pdf:
         assert len(pdf.pages) == 2 and str(pdf.Root.Lang) == 'en'
@@ -76,7 +83,7 @@ def test_second_run_writes_nothing(made):
 
 def test_report_only_and_failures_leave_the_file(made, tmp_path, monkeypatch):
     was = made.read_bytes()
-    assert pdfmeta.clear_file(made, apply=False)[0]['info'] == 2
+    assert pdfmeta.clear_file(made, apply=False)[0]['info'] == info_keys(made)
     assert made.read_bytes() == was
     calls = iter([['a'], ['b']])
     monkeypatch.setattr(pdfmeta, '_print', lambda pdf: next(calls))
