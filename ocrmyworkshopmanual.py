@@ -54,6 +54,8 @@ Tuning notes (learned on Toyota FSM scans):
                    only linked when it is beside the linking file, and the result is
                    verified case-sensitively before it is kept. --no-fix-links to skip.
                    See pdflinks.py, which is also runnable on its own.
+  CLEAR METADATA (--clear-metadata, off) the output loses its document information, XMP
+                   packets and authoring programs' private data. See pdfmeta.py.
   GENERIC JBIG2 only: each page is a self-contained JBIG2 stream (no shared glyph
                    dictionary), so it renders everywhere — PDFium (Chrome/Edge)
                    renders a shared dictionary as BLANK pages, so that mode isn't offered.
@@ -108,6 +110,7 @@ from pypdf import PdfReader, PdfWriter
 
 import pdffonts
 import pdflinks
+import pdfmeta
 import pdforient
 import pdfrepair
 import pdfspaces
@@ -5334,8 +5337,29 @@ def _fix_links_stage(src_p: Path, out_p: Path, res: dict) -> None:
         pass
 
 
+def _clear_metadata_stage(out_p: Path, res: dict) -> None:
+    """Clear the OUTPUT's metadata (`--clear-metadata`). After the audits, which compare the
+    document information with the source's and would rightly call its absence a loss, and after
+    the link stage, whose save could write some back. Like that stage, a failure is reported on
+    the row and is not a file failure: the output stands, with the metadata it had."""
+    if not out_p.exists():
+        return
+    st, err = pdfmeta.clear_file(out_p)
+    note = res.get('note') or ''
+    if err:
+        res['note'] = note + f' (metadata NOT cleared: {err})'
+        return
+    if any(st.values()):
+        note = note.replace(' (unchanged; left in place)', ' (left in place)')
+        res['note'] = note + pdfmeta.note_for(st)
+        try:
+            res['new'] = out_p.stat().st_size
+        except OSError:
+            pass
+
+
 def compress_one(src: str, dest: str, *a, verbose: bool = False,
-                 fix_links: bool = True, **kw) -> dict:
+                 fix_links: bool = True, clear_metadata: bool = False, **kw) -> dict:
     """Run `_compress_one` with library logging captured and attached to THIS file's result,
     then rewrite the output's cross-file links for browsers (`fix_links`, default on).
 
@@ -5346,6 +5370,8 @@ def compress_one(src: str, dest: str, *a, verbose: bool = False,
         res = _compress_one(src, dest, *a, **kw)
         if fix_links and isinstance(res, dict) and not res.get('err'):
             _fix_links_stage(Path(src), Path(dest), res)
+        if clear_metadata and isinstance(res, dict) and not res.get('err'):
+            _clear_metadata_stage(Path(dest), res)
     if isinstance(res, dict) and warns:
         res['warns'] = warns
     return res
@@ -6574,6 +6600,12 @@ def main():
                          'case-sensitively against the real directory listing before it is '
                          'kept — a URL that opens on Windows and 404s on a Linux server is '
                          'worse than the inert link it replaced')
+    ap.add_argument('--clear-metadata', action='store_true',
+                    help='clear the output\'s metadata: document information (title, author, '
+                         'programs, dates), XMP packets and authoring programs\' private data. '
+                         'OFF by default, because a title can be the only place a manual '
+                         'carries its publication code. Pages, links, bookmarks and text are '
+                         'checked to be the same before the result is kept')
     ap.add_argument('--born-digital', choices=BORN_DIGITAL_LEVELS, default='full',
                     metavar='LEVEL',
                     help='what to do with a born-digital (vector/text) PDF, which is never '
@@ -6866,6 +6898,7 @@ def main():
           f'{"despeckle" if not args.no_despeckle else "no despeckle"}, '
           f'{photo_desc}, {ocr_desc}, {bd_desc}, '
           f'{"fix-links" if not args.no_fix_links else "links as-is"}, '
+          f'{"clear-metadata, " if args.clear_metadata else ""}'
           f'{"de-watermark" if not args.no_dewatermark else "watermarks as-is"}, '
           f'{"fix-spaces" if not args.no_fix_spaces else "spaces as-is"}, '
           f'{"merge-fonts" if not args.no_merge_fonts else "fonts as-is"}, '
@@ -6982,6 +7015,7 @@ def main():
                                   fix_orientation=not args.no_fix_orientation,
                                   replace_text=args.replace_text,
                                   fix_links=not args.no_fix_links,
+                                  clear_metadata=args.clear_metadata,
                                   verbose=args.verbose): (s, d)
                         for s, d in jobs}
             for i, fut in enumerate(cf.as_completed(futs), 1):

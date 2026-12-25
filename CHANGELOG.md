@@ -5,6 +5,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — `--clear-metadata` / `pdfmeta.py`: leave nothing about who made the file
+
+Manufacturer bulletins carried staff IDs as their author, and thousands of figure PDFs an Illustrator
+or Distiller stamp with the title "untitled". The new last step deletes the document information, every
+XMP packet (also in direct dictionaries under marked content) and `/PieceInfo`. The result is compared
+with the file (pages, decoded content, boxes, annotations, bookmarks, catalog keys) before it replaces
+it; an encrypted file is left alone. Off by default.
+
 ### Added — `pdforient.py`: scan pages shown sideways by their `/Rotate` are turned upright
 
 A 140-page body repair manual stored every upright scan under `/Rotate 270`, so it read sideways in

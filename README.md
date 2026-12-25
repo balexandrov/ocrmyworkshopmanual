@@ -71,7 +71,7 @@ any tree of scanned documents. For each page it decides the right treatment, com
 **Companion tools** — [tools](docs/tools.md)
 - `combine_manual.py` merges loose page images/PDFs into one manual; `scan_candidates.py` ranks
   folders worth compressing; `helpers/` builds work lists, audits a pass and promotes results
-- `pdflinks.py`, `pdfspaces.py`, `pdffonts.py`, `pdfwatermark.py` run each clean-up stage on its
+- `pdflinks.py`, `pdfmeta.py`, `pdfspaces.py`, `pdffonts.py`, `pdfwatermark.py` run each clean-up stage on its
   own; `pdfrepair.py` gives pages back fonts/images/graphics states their content uses but their
   resources lack; `ocrmypdf_paddle.py` and `ocrmypdf_yomitoku.py` are the paddle and yomitoku
   engines as plain OCRmyPDF plugins
@@ -181,6 +181,7 @@ python ocrmyworkshopmanual.py --from-list reports/lossless_list.txt --dest OUT -
 | `--no-merge-fonts` | off | Leave [per-page font subsets](docs/cleanup.md#per-page-font-subsets-pdffontspy) as they are. Merging is on by default and costs one font walk on a file with none |
 | `--no-fix-orientation` | off | Leave scan pages as their `/Rotate` shows them. With OCR on, a spread of up to 8 scan pages per stored `/Rotate` is read by Tesseract orientation detection; a group is turned only when 3+ confident reads agree. About three reads on an upright scan, none on a born-digital file. See `pdforient.py` |
 | `--no-fix-links` | off | Don't [rewrite browser-dead cross-file links](docs/links.md). The rewrite is on by default: `/GoToR` and `/Launch` become relative `/URI`, in annotations and bookmarks. Internal `/GoTo` is never touched, so re-runs are no-ops |
+| `--clear-metadata` | off | Clear the output's document information (title, author, programs, dates), XMP packets and authoring programs' private data. Opt-in: a title can be the only place a manual carries its publication code. Pages, links and bookmarks are checked to be unchanged |
 | `--born-digital LEVEL` | `full` | How to [optimise](docs/lossless.md) a born-digital PDF (never rasterised): `copy` byte-for-byte · `lossless` re-store streams and objects, drop authoring XMP, merge duplicate images — every page decodes identically · `full` + JPEG q85 for losslessly stored images (252 → 67 MB on a browser-printed manual) · `max` + zopfli, ~700× the CPU, needs `pip install zopfli` |
 | `--born-digital-min-mb N` | `--min-compress-mb` | Size floor for born-digital optimisation alone. Lower it to sweep small born-digital files without letting the raster path re-image small scans |
 | `--reencode-jpeg Q` | `0` (off) | Born-digital files only: also re-encode images already stored as JPEG at quality Q, each kept only when 25% smaller and PSNR >= 30 dB. For page scans that carry visible text (a translation layer drawn over each scan), which are never rasterised; the text and layers stay untouched |
